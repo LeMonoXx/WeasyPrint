@@ -225,14 +225,20 @@ def draw_first_line(stream, textbox, text_overflow, block_ellipsis, matrix):
                     string += f'>{-offset}<'
                 string += f'{glyph_id:02x}' if font.bitmap else f'{glyph_id:04x}'
 
-            # Get glyph logical widths.
+            # Get glyph logical widths. A variable font's Pango extent is the
+            # default instance, while the embedded program is instantiated at
+            # the requested weight. The dictionary width has to be that advance
+            # so the kerning below is computed from the same number.
             if glyph_id in font.widths:
                 logical_width = font.widths[glyph_id]
             else:
-                pango.pango_font_get_glyph_extents(
-                    pango_font, glyph_id, stream.ink_rect, stream.logical_rect)
-                logical_width = font.widths[glyph_id] = round(
-                    stream.logical_rect.width * 1000 * FROM_UNITS / font_size)
+                logical_width = font.design_width(glyph_id)
+                if logical_width is None:
+                    pango.pango_font_get_glyph_extents(
+                        pango_font, glyph_id, stream.ink_rect, stream.logical_rect)
+                    logical_width = round(
+                        stream.logical_rect.width * 1000 * FROM_UNITS / font_size)
+                font.widths[glyph_id] = logical_width
 
             # Set kerning, word spacing, letter spacing.
             kerning = logical_width + offset - width * 1000 * FROM_UNITS / font_size

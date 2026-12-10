@@ -116,6 +116,7 @@ class Font:
         self.to_unicode = {}
         self.missing = {}
         self.used_in_forms = False
+        self._variable_width_cache = None
 
         # Set font flags.
         self.flags = 2 ** (3 - 1)  # Symbolic, custom character set
@@ -123,6 +124,57 @@ class Font:
             self.flags += 2 ** (7 - 1)  # Italic
         if b'Serif' in name.split(' '):
             self.flags += 2 ** (2 - 1)  # Serif
+
+    def design_width(self, glyph_id):
+        """PDF width of one variable-font glyph, in 1000ths of an em.
+
+        Pango's glyph extents follow the default instance. The embedded font is
+        later instantiated at the requested weight, and PDF/UA-1 clause 7.21.5
+        requires the dictionary width to match that program. Static fonts and
+        glyphs the instance does not contain return None, and the caller keeps
+        the Pango extent.
+        """
+        if self.bitmap or 'fvar' not in self.tables:
+            return None
+        return self._variable_widths().get(glyph_id)
+
+    def _apply_variations(self, ttfont):
+        """Fill axis locations the embedded instance will use."""
+        axes = {axis.axisTag: axis for axis in ttfont['fvar'].axes}
+        if 'wght' in axes and 'wght' not in self.variations:
+            self.variations['wght'] = self.weight
+        if 'opsz' in axes and 'opsz' not in self.variations:
+            self.variations['opsz'] = self.font_size
+        if 'slnt' in axes and 'slnt' not in self.variations:
+            slnt = 0
+            if self.style == 1:
+                if axes['slnt'].maxValue == 0:
+                    slnt = axes['slnt'].minValue
+                else:
+                    slnt = axes['slnt'].maxValue
+            self.variations['slnt'] = slnt
+        if 'ital' in axes and 'ital' not in self.variations:
+            self.variations['ital'] = int(self.style == 2)
+
+    def _variable_widths(self):
+        """Advances of the instance this face will embed, keyed by glyph id."""
+        if self._variable_width_cache is not None:
+            return self._variable_width_cache
+        self._variable_width_cache = {}
+        try:
+            ttfont = TTFont(io.BytesIO(self.file_content), fontNumber=self.index)
+            self._apply_variations(ttfont)
+            ttfont = instantiateVariableFont(ttfont, self.variations, static=True)
+        except Exception as exception:
+            LOGGER.warning('Unable to instantiate "%s" variable font', self.family)
+            LOGGER.debug('Original exception:', exc_info=exception)
+            return self._variable_width_cache
+        upem = ttfont['head'].unitsPerEm or self.upem
+        metrics = ttfont['hmtx'].metrics
+        for glyph_id, name in enumerate(ttfont.getGlyphOrder()):
+            self._variable_width_cache[glyph_id] = round(
+                metrics[name][0] * 1000 / upem)
+        return self._variable_width_cache
 
     def get_unused_glyph_id(self, codepoint):
         """Get a glyph id that’s not used in the font, for given Unicode codepoint."""
@@ -146,21 +198,7 @@ class Font:
         if 'fvar' in self.tables:
             full_font = io.BytesIO(self.file_content)
             ttfont = TTFont(full_font, fontNumber=self.index)
-            axes = {axis.axisTag: axis for axis in ttfont['fvar'].axes}
-            if 'wght' in axes and 'wght' not in self.variations:
-                self.variations['wght'] = self.weight
-            if 'opsz' in axes and 'opsz' not in self.variations:
-                self.variations['opsz'] = self.font_size
-            if 'slnt' in axes and 'slnt' not in self.variations:
-                slnt = 0
-                if self.style == 1:
-                    if axes['slnt'].maxValue == 0:
-                        slnt = axes['slnt'].minValue
-                    else:
-                        slnt = axes['slnt'].maxValue
-                self.variations['slnt'] = slnt
-            if 'ital' in axes and 'ital' not in self.variations:
-                self.variations['ital'] = int(self.style == 2)
+            self._apply_variations(ttfont)
             partial_font = io.BytesIO()
             try:
                 ttfont = instantiateVariableFont(ttfont, self.variations, static=True)

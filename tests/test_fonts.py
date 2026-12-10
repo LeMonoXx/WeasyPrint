@@ -1,6 +1,14 @@
 """Test the fonts features."""
 
 import gc
+import io
+import tempfile
+from pathlib import Path
+
+from fontTools.designspaceLib import DesignSpaceDocument
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.varLib import build
 
 from weasyprint import CSS
 from weasyprint.pdf.fonts import Font
@@ -197,3 +205,81 @@ def test_woff_simple():
     assert span1.width == span3.width
     # the default font does not match the loaded fonts
     assert span1.width != span4.width
+
+
+def _variable_probe():
+    """A variable font whose A grows from 400 units at wght 200 to 700 at wght 700."""
+    def master(path, advance):
+        builder = FontBuilder(1000, isTTF=True)
+        builder.setupGlyphOrder(['.notdef', 'A'])
+        builder.setupCharacterMap({0x41: 'A'})
+        empty = TTGlyphPen(None).glyph()
+        pen = TTGlyphPen(None)
+        pen.moveTo((0, 0))
+        pen.lineTo((advance, 0))
+        pen.lineTo((advance, 700))
+        pen.lineTo((0, 700))
+        pen.closePath()
+        builder.setupGlyf({'.notdef': empty, 'A': pen.glyph()})
+        builder.setupHorizontalMetrics({'.notdef': (500, 0), 'A': (advance, 0)})
+        builder.setupHorizontalHeader(ascent=800, descent=-200)
+        builder.setupNameTable({'familyName': 'Probe', 'styleName': 'Regular'})
+        builder.setupOS2()
+        builder.setupPost()
+        builder.save(path)
+
+    folder = Path(tempfile.mkdtemp())
+    light, heavy = folder / 'light.ttf', folder / 'heavy.ttf'
+    master(light, 400)
+    master(heavy, 700)
+    designspace = DesignSpaceDocument()
+    axis = designspace.newAxisDescriptor()
+    axis.tag = 'wght'
+    axis.name = 'Weight'
+    axis.minimum = 200
+    axis.default = 200
+    axis.maximum = 900
+    designspace.addAxis(axis)
+    for path, weight in ((light, 200), (heavy, 700)):
+        source = designspace.newSourceDescriptor()
+        source.path = str(path)
+        source.familyName = 'Probe'
+        source.styleName = 'Regular'
+        source.location = {'Weight': weight}
+        designspace.addSource(source)
+    variable = build(designspace)[0]
+    content = io.BytesIO()
+    variable.save(content)
+    return content.getvalue()
+
+
+def _face(file_content, weight):
+    font = Font.__new__(Font)
+    font.bitmap = False
+    font.tables = ['fvar', 'glyf', 'hmtx']
+    font.file_content = file_content
+    font.index = 0
+    font.variations = {}
+    font.weight = weight
+    font.font_size = 12
+    font.style = 0
+    font.upem = 1000
+    font.family = 'Probe'
+    font._variable_width_cache = None
+    return font
+
+
+def test_variable_font_design_width_follows_weight():
+    """Dictionary widths follow the instantiated advance, not the default one."""
+    file_content = _variable_probe()
+    regular = _face(file_content, 400)
+    bold = _face(file_content, 700)
+    # wght 200 is 400 units, wght 700 is 700. wght 400 interpolates to 520.
+    assert regular.design_width(1) == 520
+    assert bold.design_width(1) == 700
+    assert regular.design_width(50) is None
+
+    static = Font.__new__(Font)
+    static.bitmap = False
+    static.tables = ['glyf']
+    assert static.design_width(1) is None
